@@ -53,143 +53,328 @@ TURNOFFWARNINGSMSG = """Warnings can be turned off with:
 import warnings
 warnings.filterwarnings('ignore', category=DeprecationWarning
 """
+DIALECT_LIST = ['oracle', 'mysql', 'mssql', 'sqllite', 'postgresql']
+AUTHENTICATION_LIST = ['password', 'os', 'wallet']
 
-def db_connect(*args, **kwargs):
+def db_connect(arg, **kwargs):
     """
-    Connect to your database.
+        Function to set up a database connection session using a dictionary of connection information.
+        The current configuration file format is below ([DATABASE] block passed to this function):
+
+            [DATABASE]
+            hostname = [...]
+            username = [...]
+            database_name = [...]
+            port = [...]
+            driver = [...]
+            dialect = [...] (required)
+            alias = [...]
+            authentication = [...] (required)
+            lib_dir = 
+            config_dir = [...]
+            url = [...]
+
+        Though a dictionary of key/value pairs matching the above keys can also be passed into the function.
+
+        Dialect and authentication fields are always required and must be in the DIALECT_LIST and
+        AUTHENTICATION_LIST as follows:
+
+            DIALECT_LIST = ['oracle', 'mysql', 'mssql', 'sqllite', 'postgresql']
+            AUTHENTICATION_LIST = ['password', 'os', 'wallet']
+
+        If a url is not provided in the dictionary block, an attempt will be made to construct one based on
+        the other variables, in which case, hostname, database_name, and port are required unless
+        an alias is provided.  If the authentication method is 'password', a username is also required.
+
+        Additional information for Oracle databases:
+            1) Driver is required for Oracle databases and must be one of cx_oracle or oracledb if a url is
+               not provided.  Note that cx_oracle is deprecated in it's entirety in favor of oracledb.
+            2) Authentication methods 'os' and 'wallet' are specific to oracle databases.  If your
+               authentication method is 'wallet' and that wallet is pointed to an alias, that alias must be
+               provided or used in the provided url.
+            3) For 'os' and 'wallet' authentications, username and password are automatically set to ''.
+
+        Parameters
+        ----------
+        db_dict: dict
+            Dictionary of database connection information following the above constraints and requirements.
+
+        Returns
+        -------
+        session : SQLAlchemy session
+            A bound SQLAlchemy session instance that can be passed to pisces for queries
+
+    """
+    # format inputs into dictionary to pass along decision tree
+    if type(arg) == str:
+        kwargs['url'] = arg
+        db_info = kwargs
+    elif type(arg) == dict:
+        db_info = arg
+    else: 
+        db_info = kwargs
+
+    print(db_info)
+
+    if 'connect_args' not in db_info.keys():
+        connect_args = {}
+    else:
+        connect_args = db_info['connect_args']
+    
+    thick_mode_args = {}
+
+    if 'lib_dir' in db_info.keys():
+        thick_mode_args['lib_dir'] = db_info['lib_dir']
+    if 'config_dir' in  db_info.keys():
+        thick_mode_args['config_dir'] = db_info['config_dir']
+
+    if len(db_info) == 1:
+        if 'url' not in db_info.keys():
+            raise KeyError("A URL must be provided either as a string, as a value in a dictionary to the key 'url', \
+                           or assigned to a variable 'url' in the function call.")
+        else:
+            session = db_connect_url(db_info['url'], ex_auth = False)
+
+    else:
+        if 'dialect' not in list(db_info.keys()) or 'authentication' not in list(db_info.keys()):
+            print('am i here')
+            if 'url' in db_info.keys():
+                session = db_connect_url(db_info['url'], ex_auth = False)
+            else:
+                raise KeyError("URL is not provided and a URL cannot be constructed without dialect, authentication, information")
+        else:
+
+            # assign dialect, authenticaion, and driver at start since they are needed for all steps of
+            # decision tree
+            dialect = db_info['dialect']
+
+            if dialect not in DIALECT_LIST:
+                raise ValueError("Dialect must be one of {}".format(DIALECT_LIST))
+            
+            authentication = db_info['authentication']
+
+            if authentication not in AUTHENTICATION_LIST:
+                raise ValueError("Authentication must be one of {}".format(AUTHENTICATION_LIST))
+
+            if 'driver' not in db_info.keys():
+                driver = ''
+                driverStr= driver
+            else:
+                driver = db_info['driver']
+                driverStr = '+{}'.format(driver)
+
+            # is dialect oracle? Does thick mode need to be enabled?
+            # this is true for os authentication and wallets
+            if dialect == 'oracle' and authentication in ['os', 'wallet'] and driver == 'oracledb':
+                ex_auth = True
+                connect_args['externalauth'] = True  
+            else:
+                ex_auth = False
+
+            # find or assemble url
+            if 'url' not in db_info.keys() or db_info['url'] == '':
+                if authentication in ['os', 'wallet']:
+                    username = ''
+                    password = ''
+                else:
+                    username = db_info['username']
+
+                hostname = db_info['hostname']
+                db_name = db_info['database_name']
+                port = db_info['port']
+
+                if 'password' not in db_info.keys():
+                    password = ''
+                else:
+                    password = db_info['password']
+
+                if 'alias' not in db_info.keys():
+                    alias = None
+                else:
+                    alias = db_info['alias']
+
+                if alias is None or alias == '':
+                    dburl = '{}{}://{}:{}@{}:{}/{}'.format(dialect, driverStr, username, password, hostname, port, db_name)
+                else:
+                    dburl = '{}{}://{}:{}@{}'.format(dialect, driverStr, username, password, alias)
+
+            else:
+                dburl = db_info['url']
+
+
+            print(dburl, ex_auth, thick_mode_args, connect_args)
+
+            session = db_connect_url(dburl, ex_auth = ex_auth, connect_args = connect_args, thick_mode=thick_mode_args)
+
+    return session
+
+def db_connect_url(url, ex_auth = False, connect_args = None, thick_mode = None):
+    """
+    connect to a database to do database things...
 
     Parameters
     ----------
-    backend : string
-        One of the SQLAlchemy connection strings from
-        http://docs.sqlalchemy.org/en/rel_0_7/core/engines.html#database-urls
-    user : string, optional
-        Not required for sqlite.
-    passwd : string, optional
-        Not needed for sqlite. Prompted if needed and not provided.
-    server : string, optional
-        Database host server.
-    port : string or integer, optional
-        Port on remote server.
-    instance : string, optional
-        The database instance.  For sqlite, this is the file name.
-    conn : string, optional
-        A fully-formed SQLAlchemy style connection string.
+    url: str
+        Properly formed string containing the connection url for the database
 
     Returns
     -------
-    session : bound SQLAlchemy Session instance
-
-    Examples
-    --------
-    1. Connect to a local sqlite database file:
-
-    >>> meta, session = db_connect(conn='sqlite:///mydb.sqlite')
-    #or
-
-    >>> meta, session = db_connect(backend='sqlite', instance='mydb.sqlite')
-
-    Notes
-    -----
-    For connection string format, see:
-    http://docs.sqlalchemy.org/en/rel_0_8/core/engines.html
-
+    session : bound SQLAlchemy session instance
     """
-    #TODO: take advantage of sqlalchemy.engine.url.URL
-    #XXX: is not protected against using args and kwargs
-    if len(args) == 1:
-        kwargs['conn'] = args[0]
-
-    if kwargs.get('conn'):
-        conn = kwargs.get('conn')
-    else:
-        backend = kwargs.get('backend')
-        user = kwargs.get('user', '')
-        psswd = kwargs.get('passwd', '')
-        server = kwargs.get('server', '')
-        port = kwargs.get('port', '')
-        instance = kwargs.get('instance', '')
-
-        if backend == 'sqlite':
-            userpsswd = ''
-        else:
-            if user and not psswd:
-                psswd = getpass(f"Enter password for {user}: ")
-                userpsswd = f'{user}:{psswd}'
-            elif psswd and not user:
-                user = getpass("Enter username for given password: ")
-                userpsswd = f'{user}:{psswd}'
-            elif user and psswd:
-                userpsswd = f'{user}:{psswd}'
+    if ex_auth == True:
+        if connect_args is not None and len(connect_args) > 0:
+            if thick_mode is not None and len(thick_mode) > 0:
+                engine = sa.create_engine(url, thick_mode = thick_mode, connect_args = connect_args)
             else:
-                userpsswd = ':'
-
-        if server:
-            serverport = '@' + server
-            if port:
-                serverport += ':' + str(port)
+                engine = sa.create_engine(url, thick_mode = True, connect_args = connect_args)
         else:
-            serverport = ''
+            if thick_mode is not None and len(thick_mode) > 0:
+                engine = sa.create_engine(url, thick_mode = thick_mode)
+            else:
+                engine = sa.create_engine(url, thick_mode = True)
+    else:
+        if connect_args is not None and len(connect_args) > 0:
+            engine = sa.create_engine(url, connect_args = connect_args)
+        else:
+            engine = sa.create_engine(url)
 
-        conn = f"{backend}://{userpsswd}{serverport}/{instance}"
-
-    engine = sa.create_engine(conn)
     session = Session(bind=engine)
 
     return session
 
-# TODO: get rid of two different ways to connect to databases
-def url_connect(url):
-    """
-    Connect to a database using an RFC-1738 compliant URL, like sqlalchemy's
-    create_engine, prompting for a password if a username is supplied.
 
-    Parameters
-    ----------
-    url : string
-        A fully-formed SQLAlchemy style connection string.
-        See http://docs.sqlalchemy.org/en/latest/core/engines.html#database-urls
 
-    Returns
-    -------
-    session : bound SQLAlchemy Session instance
+# def db_connect(*args, **kwargs):
+#     """
+#     Connect to your database.
 
-    Examples
-    --------
-    SQLite database file, local:
+#     Parameters
+#     ----------
+#     backend : string
+#         One of the SQLAlchemy connection strings from
+#         http://docs.sqlalchemy.org/en/rel_0_7/core/engines.html#database-urls
+#     user : string, optional
+#         Not required for sqlite.
+#     passwd : string, optional
+#         Not needed for sqlite. Prompted if needed and not provided.
+#     server : string, optional
+#         Database host server.
+#     port : string or integer, optional
+#         Port on remote server.
+#     instance : string, optional
+#         The database instance.  For sqlite, this is the file name.
+#     conn : string, optional
+#         A fully-formed SQLAlchemy style connection string.
 
-    >>> url_connect('sqlite:///local/path/to/mydb.sqlite')
+#     Returns
+#     -------
+#     session : bound SQLAlchemy Session instance
 
-    SQLite database file, full path:
+#     Examples
+#     --------
+#     1. Connect to a local sqlite database file:
 
-    >>> url_connect('sqlite:////full/path/to/mydb.sqlite')
+#     >>> meta, session = db_connect(conn='sqlite:///mydb.sqlite')
+#     #or
+#     >>> meta, session = db_connect(backend='sqlite', instance='mydb.sqlite')
 
-    Remote Oracle, OS-authenticated (no user or password needs to be specified)
+#     Notes
+#     -----
+#     For connection string format, see:
+#     http://docs.sqlalchemy.org/en/rel_0_8/core/engines.html
 
-    >>> url_connect('oracle://dbserver.lanl.gov:8080/mydb')
+#     """
+#     #TODO: take advantage of sqlalchemy.engine.url.URL
+#     #XXX: is not protected against using args and kwargs
+#     if len(args) == 1:
+#         kwargs['conn'] = args[0]
 
-    Remote Oracle, password-authenticated (specify user, prompted for password)
+#     if kwargs.get('conn'):
+#         conn = kwargs.get('conn')
+#     else:
+#         backend = kwargs.get('backend')
+#         user = kwargs.get('user', '')
+#         psswd = kwargs.get('passwd', '')
+#         server = kwargs.get('server', '')
+#         port = kwargs.get('port', '')
+#         instance = kwargs.get('instance', '')
 
-    >>> url_connect('oracle://scott@dbserver.lanl.gov:8080/mydb')
-    Enter password for scott:
+#         if backend == 'sqlite':
+#             userpsswd = ''
+#         else:
+#             if user and not psswd:
+#                 psswd = getpass(f"Enter password for {user}: ")
+#                 userpsswd = f'{user}:{psswd}'
+#             elif psswd and not user:
+#                 user = getpass("Enter username for given password: ")
+#                 userpsswd = f'{user}:{psswd}'
+#             elif user and psswd:
+#                 userpsswd = f'{user}:{psswd}'
+#             else:
+#                 userpsswd = ':'
 
-    Remote Oracle, password-authenticated (password specified)
+#         if server:
+#             serverport = '@' + server
+#             if port:
+#                 serverport += ':' + str(port)
+#         else:
+#             serverport = ''
 
-    >>> url_connect('oracle://scott:tiger@dbserver.lanl.gov:8080/mydb')
+#         conn = f"{backend}://{userpsswd}{serverport}/{instance}"
 
-    """
-    this_url = sa.engine.url.make_url(url)
-    if this_url.username and not this_url.password:
-        this_url.password = getpass(f"Enter password for {this_url.username}: ")
+#     engine = sa.create_engine(conn)
+#     session = Session(bind=engine)
 
-    e = sa.create_engine(this_url)
+#     return session
 
-    session = Session(bind=e)
+# # TODO: get rid of two different ways to connect to databases
+# def url_connect(url):
+#     """
+#     Connect to a database using an RFC-1738 compliant URL, like sqlalchemy's
+#     create_engine, prompting for a password if a username is supplied.
 
-    return session
+#     Parameters
+#     ----------
+#     url : string
+#         A fully-formed SQLAlchemy style connection string.
+#         See http://docs.sqlalchemy.org/en/latest/core/engines.html#database-urls
+
+#     Returns
+#     -------
+#     session : bound SQLAlchemy Session instance
+
+#     Examples
+#     --------
+#     SQLite database file, local:
+#     >>> url_connect('sqlite:///local/path/to/mydb.sqlite')
+
+#     SQLite database file, full path:
+#     >>> url_connect('sqlite:////full/path/to/mydb.sqlite')
+
+#     Remote Oracle, OS-authenticated (no user or password needs to be specified)
+#     >>> url_connect('oracle://dbserver.lanl.gov:8080/mydb')
+
+#     Remote Oracle, password-authenticated (specify user, prompted for password)
+#     >>> url_connect('oracle://scott@dbserver.lanl.gov:8080/mydb')
+#     Enter password for scott:
+
+#     Remote Oracle, password-authenticated (password specified)
+#     >>> url_connect('oracle://scott:tiger@dbserver.lanl.gov:8080/mydb')
+
+#     """
+#     this_url = sa.engine.url.make_url(url)
+#     if this_url.username and not this_url.password:
+#         this_url.password = getpass(f"Enter password for {this_url.username}: ")
+
+#     e = sa.create_engine(this_url)
+
+#     session = Session(bind=e)
+
+#     return session
 
 # TODO: rename this to "load_table", and make it work on a single table
 @deprecated('This will be load_tables in pisces.crud in next version. ' + TURNOFFWARNINGSMSG)
+
 def get_tables(bind, fulltablenames, metadata=None, primary_keys=None,
                base=None):
     """
@@ -243,14 +428,12 @@ def get_tables(bind, fulltablenames, metadata=None, primary_keys=None,
     Examples
     --------
     # for unknown table
-
     >>> import pisces.schema.css3 as css
     >>> RandomTable = get_tables(engine, ['randomtable'])
 
     # for a known/prototype table
-
     >>> class Site(css.Site):
-    ...     __tablename__ = 'myaccount.my_site_tablename'
+            __tablename__ = 'myaccount.my_site_tablename'
 
     """
     if not metadata:
@@ -375,12 +558,10 @@ def gen_id(i=0):
 
     Examples
     --------
-
     >>> lastorid = 7
     >>> orid = gen_id(lastorid)
     >>> orid.next()
     8
-
     >>> orid.next()
     9
 
@@ -430,10 +611,8 @@ def travel_times(ref, deg=None, km=None, depth=0.):
     --------
     Get relative P arrival and 2.7 km/sec surface wave arrival at 35 degrees
     distance.
-
     >>> times = travel_times(['P', 2.7], deg=35.0)
     To get absolute window, add the origin time like:
-
     >>> w1, w2 = times + epoch_origin_time
 
     Notes
@@ -546,26 +725,21 @@ def get_lastids(session, Lastid, keynames=None, expunge=True, create=False):
     Examples
     --------
     Get and set lastid values directly by name or by attribute.
-
     >>> last = get_lastids(session, Lastid, ['orid', 'arid'])
     >>> last.orid, last['orid']
     Lastid(keyname='orid'), Lastid(keyname='orid')
 
     Test for their existence by name.
-
     >>> 'orid' in last
     True
 
     Use the Lastid's 'next' generator behavior for readable code
-
     >>> next(last.orid)
     18
-
     >>> last.orid.keyvalue
     18
 
     Update your database when you're done.
-
     >>> session.add_all(ids.values())
     >>> session.commit()
 
@@ -708,7 +882,6 @@ def load_config(config):
                   'arrival': 'othermodule',
                   }
     # or
-
     >>> import configparser
     >>> config = configparser.ConfigParser()
     >>> config.read('pisces.cfg')
@@ -764,7 +937,6 @@ def _get_entities(query, *requested_classes):
     Examples
     --------
     # if the Sensor class wasn't part of the query.
-
     >>> get_preferred_entities(query, 'Site', 'Sitechan', 'Sensor')
     [Site , Sitechan, None]
 
